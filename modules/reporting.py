@@ -6,15 +6,16 @@ from typing import Optional
 
 import pandas as pd
 
-from modules import analytics
+from modules import analytics, auth
 from storage import database as db
-from storage.database import ValidationError
+from storage.database import AccessDeniedError, ValidationError
 
 
 def load_group_records(
     group_id: Optional[int] = None,
     subject_id: Optional[int] = None,
     semester: Optional[int] = None,
+    actor: Optional[dict] = None,
 ) -> pd.DataFrame:
     sql = """
         SELECT s.id AS student_id,
@@ -27,16 +28,31 @@ def load_group_records(
                wt.name AS work_type_name,
                wt.weight,
                r.grade,
-               COALESCE(r.attendance, 'П') AS attendance
+               r.attendance
         FROM students s
         JOIN groups g ON g.id = s.group_id
-        JOIN lessons l ON l.group_id = s.group_id
-        JOIN subjects sub ON sub.id = l.subject_id
-        JOIN work_types wt ON wt.id = l.work_type_id
-        LEFT JOIN records r ON r.lesson_id = l.id AND r.student_id = s.id
+        LEFT JOIN records r ON r.student_id = s.id
+        LEFT JOIN lessons l ON l.id = r.lesson_id
+        LEFT JOIN subjects sub ON sub.id = l.subject_id
+        LEFT JOIN work_types wt ON wt.id = l.work_type_id
         WHERE 1=1
     """
     params: list = []
+    if actor is not None:
+        if actor.get("role") == "student":
+            if not actor.get("student_id"):
+                raise AccessDeniedError("Учётная запись не привязана к студенту")
+            if subject_id is not None:
+                auth.require_subject_access(actor, subject_id, edit=False)
+            sql += " AND s.id = %s"
+            params.append(actor["student_id"])
+        elif actor.get("role") == "teacher":
+            if subject_id is not None:
+                auth.require_subject_access(actor, subject_id, edit=False)
+            sql += " AND sub.teacher_user_id = %s"
+            params.append(actor["id"])
+        elif actor.get("role") != "admin":
+            raise AccessDeniedError("Недостаточно прав")
     if group_id is not None:
         sql += " AND s.group_id = %s"
         params.append(group_id)
@@ -49,17 +65,9 @@ def load_group_records(
     sql += " ORDER BY g.name, s.full_name, l.lesson_date, l.id"
     rows = db.fetch_all(sql, params)
     columns = [
-        "student_id",
-        "full_name",
-        "group_name",
-        "subject_name",
-        "lesson_id",
-        "lesson_date",
-        "topic",
-        "work_type_name",
-        "weight",
-        "grade",
-        "attendance",
+        "student_id", "full_name", "group_name", "subject_name",
+        "lesson_id", "lesson_date", "topic", "work_type_name",
+        "weight", "grade", "attendance",
     ]
     return pd.DataFrame(rows, columns=columns)
 
@@ -68,9 +76,10 @@ def build_summary(
     group_id: Optional[int] = None,
     subject_id: Optional[int] = None,
     semester: Optional[int] = None,
+    actor: Optional[dict] = None,
 ) -> pd.DataFrame:
     return analytics.compute_summary(
-        load_group_records(group_id, subject_id, semester)
+        load_group_records(group_id, subject_id, semester, actor=actor)
     )
 
 
@@ -101,10 +110,18 @@ def export_summary_csv(
     group_id: Optional[int] = None,
     subject_id: Optional[int] = None,
     semester: Optional[int] = None,
+    actor: Optional[dict] = None,
 ) -> bytes:
-    summary = build_summary(group_id, subject_id, semester)
+    if actor is not None:
+        if actor.get("role") == "student":
+            auth.require_permission(actor, "export_own")
+        elif actor.get("role") == "teacher":
+            auth.require_permission(actor, "export_subjects")
+        else:
+            auth.require_permission(actor, "export_all")
+    summary = build_summary(group_id, subject_id, semester, actor=actor)
     if summary.empty:
-        raise ValidationError("Нет данных для экспорта: в группе отсутствуют студенты")
+        raise ValidationError("Нет данных для экспорта: в выборке отсутствуют студенты")
     return _to_csv_bytes(
         summary.drop(columns=["student_id"]),
         {
@@ -117,10 +134,12 @@ def export_summary_csv(
     )
 
 
-def export_students(df: pd.DataFrame, fmt: str = "csv") -> bytes:
+def export_students(df: pd.DataFrame, fmt: str = "csv", actor: Optional[dict] = None) -> bytes:
+    if actor is not None:
+        auth.require_permission(actor, "export_all")
     if df is None or df.empty:
         raise ValidationError("Нет данных для экспорта: список студентов пуст")
-    out = df.drop(columns=[c for c in ("id", "group_id") if c in df.columns])
+    out = df.drop(columns=[c for c in ("id", "group_id", "user_id") if c in df.columns])
     mapping = {
         "full_name": "ФИО",
         "student_card_num": "Номер зачётки",
@@ -133,10 +152,17 @@ def export_students(df: pd.DataFrame, fmt: str = "csv") -> bytes:
     return _to_csv_bytes(out, mapping)
 
 
-def export_records(df: pd.DataFrame, fmt: str = "csv") -> bytes:
+def export_records(df: pd.DataFrame, fmt: str = "csv", actor: Optional[dict] = None) -> bytes:
+    if actor is not None:
+        if actor.get("role") == "student":
+            auth.require_permission(actor, "export_own")
+        elif actor.get("role") == "teacher":
+            auth.require_permission(actor, "export_subjects")
+        else:
+            auth.require_permission(actor, "export_all")
     if df is None or df.empty:
         raise ValidationError("Нет данных для экспорта: записи не найдены")
-    out = df.drop(columns=[c for c in ("id",) if c in df.columns])
+    out = df.drop(columns=[c for c in ("id", "student_id", "subject_id") if c in df.columns])
     mapping = {
         "student_name": "Студент",
         "student_card_num": "Номер зачётки",
@@ -160,10 +186,17 @@ def export_analytics_report(
     date_to: Optional[date] = None,
     by: Optional[str] = None,
     fmt: str = "csv",
+    actor: Optional[dict] = None,
 ) -> bytes:
+    if actor is not None:
+        if actor.get("role") == "student":
+            auth.require_permission(actor, "export_own")
+        elif actor.get("role") == "teacher":
+            auth.require_permission(actor, "export_subjects")
+        else:
+            auth.require_permission(actor, "export_all")
     kpi = analytics.compute_kpi(records_df, date_from, date_to)
-    kpi_rows = [{"Показатель": key, "Значение": value} for key, value in kpi.items()]
-    kpi_df = pd.DataFrame(kpi_rows)
+    kpi_df = pd.DataFrame([{"Показатель": k, "Значение": v} for k, v in kpi.items()])
     groups_df = analytics.group_summary(records_df, by) if by else pd.DataFrame()
     if fmt == "xlsx":
         buffer = io.BytesIO()
@@ -181,7 +214,9 @@ def export_analytics_report(
     return buffer.getvalue()
 
 
-def export_action_log(df: pd.DataFrame, fmt: str = "csv") -> bytes:
+def export_action_log(df: pd.DataFrame, fmt: str = "csv", actor: Optional[dict] = None) -> bytes:
+    if actor is not None:
+        auth.require_permission(actor, "view_action_log")
     if df is None or df.empty:
         raise ValidationError("Журнал действий пуст")
     out = df.copy()
@@ -192,6 +227,7 @@ def export_action_log(df: pd.DataFrame, fmt: str = "csv") -> bytes:
         "object_id": "ID объекта",
         "result": "Результат",
         "username": "Пользователь",
+        "user_id": "ID пользователя",
         "old_values": "Было",
         "new_values": "Стало",
     }
@@ -205,12 +241,13 @@ def build_student_chart(
     group_id: Optional[int] = None,
     subject_id: Optional[int] = None,
     semester: Optional[int] = None,
+    actor: Optional[dict] = None,
 ):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    summary = build_summary(group_id, subject_id, semester)
+    summary = build_summary(group_id, subject_id, semester, actor=actor)
     fig, ax = plt.subplots(figsize=(7, 3))
     if summary.empty:
         ax.set_title("Нет данных для построения графика")
@@ -228,50 +265,33 @@ def build_student_chart(
     return fig
 
 
-def build_subject_chart(group_id: Optional[int] = None):
+def build_subject_chart(records_df: pd.DataFrame):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    if group_id:
-        rows = db.fetch_all(
-            """
-            SELECT sub.name AS subject, AVG(r.grade)::float AS avg_grade
-            FROM records r
-            JOIN lessons l ON l.id = r.lesson_id
-            JOIN subjects sub ON sub.id = l.subject_id
-            WHERE l.group_id = %s AND r.grade IS NOT NULL
-            GROUP BY sub.name
-            ORDER BY sub.name
-            """,
-            (group_id,),
-        )
-    else:
-        rows = db.fetch_all(
-            """
-            SELECT sub.name AS subject, AVG(r.grade)::float AS avg_grade
-            FROM records r
-            JOIN lessons l ON l.id = r.lesson_id
-            JOIN subjects sub ON sub.id = l.subject_id
-            WHERE r.grade IS NOT NULL
-            GROUP BY sub.name
-            ORDER BY sub.name
-            """
-        )
     fig, ax = plt.subplots(figsize=(7, 3))
-    if not rows:
+    if records_df is None or records_df.empty or "subject_name" not in records_df.columns:
+        ax.set_title("Нет данных по дисциплинам")
+        ax.axis("off")
+        fig.tight_layout()
+        return fig
+    graded = records_df.dropna(subset=["grade", "subject_name"])
+    if graded.empty:
         ax.set_title("Нет оценок по дисциплинам")
         ax.axis("off")
-    else:
-        names = [row["subject"] for row in rows]
-        values = [float(row["avg_grade"] or 0) for row in rows]
-        positions = range(len(names))
-        ax.bar(positions, values, color="#55a868")
-        ax.set_xticks(list(positions))
-        ax.set_xticklabels(names, rotation=20, ha="right", fontsize=9)
-        ax.set_ylim(0, 5)
-        ax.set_ylabel("Средний балл")
-        ax.set_title("Средний балл по дисциплинам")
+        fig.tight_layout()
+        return fig
+    grouped = graded.groupby("subject_name")["grade"].mean().sort_index()
+    names = list(grouped.index)
+    values = [float(v) for v in grouped.values]
+    positions = range(len(names))
+    ax.bar(positions, values, color="#55a868")
+    ax.set_xticks(list(positions))
+    ax.set_xticklabels(names, rotation=20, ha="right", fontsize=9)
+    ax.set_ylim(0, 5)
+    ax.set_ylabel("Средний балл")
+    ax.set_title("Средний балл по дисциплинам")
     fig.tight_layout()
     return fig
 
@@ -314,12 +334,13 @@ def build_trend_chart(records_df: pd.DataFrame):
         ax.axis("off")
         fig.tight_layout()
         return fig
-    graded["lesson_date"] = pd.to_datetime(graded["lesson_date"])
+    graded["lesson_date"] = pd.to_datetime(graded["lesson_date"], errors="coerce")
+    graded = graded.dropna(subset=["lesson_date"])
     grouped = graded.groupby("lesson_date")["grade"].mean().sort_index()
     ax.plot(grouped.index, grouped.values, marker="o", color="#8172b2")
     ax.set_ylim(0, 5)
     ax.set_ylabel("Средний балл")
-    ax.set_title("Динамика среднего балла по датам занятий")
+    ax.set_title("Динамика среднего балла")
     fig.autofmt_xdate()
     fig.tight_layout()
     return fig
@@ -336,11 +357,12 @@ def build_attendance_chart(records_df: pd.DataFrame):
         ax.axis("off")
         fig.tight_layout()
         return fig
-    counts = records_df["attendance"].value_counts()
-    if counts.empty:
-        ax.set_title("Нет записей")
+    att = records_df["attendance"].dropna()
+    if att.empty:
+        ax.set_title("Нет отмеченной посещаемости")
         ax.axis("off")
     else:
+        counts = att.value_counts()
         ax.pie(counts.values, labels=counts.index, autopct="%1.1f%%")
         ax.set_title("Посещаемость")
     fig.tight_layout()
