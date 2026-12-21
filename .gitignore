@@ -13,3 +13,5 @@ env/
 *.log
 .env
 .DS_Store
+.agents/
+.streamlit/

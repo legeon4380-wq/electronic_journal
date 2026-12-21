@@ -1,8 +1,8 @@
-from unittest.mock import MagicMock, patch
+﻿from unittest.mock import MagicMock, patch
 
 import pytest
 
-from modules import analytics, auth, notifications
+from modules import auth, notifications
 from storage.database import AccessDeniedError, ValidationError
 
 ADMIN = {"id": 1, "username": "admin", "full_name": "Админ", "role": "admin", "is_active": True}
@@ -168,12 +168,15 @@ def test_notifications_list_filter_unread():
     with patch("storage.database.fetch_all", return_value=[]) as fetch_mock:
         df = notifications.list_notifications(3, unread_only=True)
     assert df.empty
-    assert "is_read=FALSE" in fetch_mock.call_args[0][0]
+    assert "is_read = FALSE" in fetch_mock.call_args[0][0]
 
 
 def test_save_record_notifies_student_and_checks_at_risk():
     lesson = {"id": 1, "group_id": 1, "subject_id": 2}
+    subject_access = {"id": 2, "teacher_user_id": 2}
     student = {"id": 10, "group_id": 1, "full_name": "Иванов", "user_id": 3}
+    old_record = None
+    subject_name = {"name": "БД"}
 
     fake_cursor = MagicMock()
     fake_cursor.fetchone.return_value = {"id": 55}
@@ -189,7 +192,7 @@ def test_save_record_notifies_student_and_checks_at_risk():
 
     with patch(
         "storage.database.fetch_one",
-        side_effect=[lesson, student, None, {"name": "БД"}],
+        side_effect=[lesson, subject_access, student, old_record, subject_name],
     ):
         with patch("storage.database.get_connection", return_value=fake_conn):
             with patch("modules.action_log.log_action"):
