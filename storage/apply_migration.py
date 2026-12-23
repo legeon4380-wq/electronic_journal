@@ -11,7 +11,7 @@ def main():
     else:
         password = os.getenv("EJ_PASSWORD")
         if not password:
-            raise SystemExit("Задайте EJ_DSN или EJ_PASSWORD")
+            raise SystemExit("??????? EJ_DSN ??? EJ_PASSWORD")
         conn = psycopg2.connect(
             host=os.getenv("EJ_HOST", "localhost"),
             port=int(os.getenv("EJ_PORT", "5432")),
@@ -19,12 +19,22 @@ def main():
             user=os.getenv("EJ_USER", "postgres"),
             password=password,
         )
-    sql = (Path(__file__).parent / "migration_v2.sql").read_text(encoding="utf-8")
+    base = Path(__file__).parent
+    migrations = sorted(base.glob("migration_*.sql"))
+    if not migrations:
+        print("SQL-????? ???????? ?? ???????")
+        return
     with conn:
         with conn.cursor() as cur:
-            cur.execute(sql)
+            for path in migrations:
+                raw = path.read_text(encoding="utf-8-sig").strip()
+                if not raw:
+                    print(f"????????? ?????? {path.name}")
+                    continue
+                print(f"???????? {path.name}")
+                cur.execute(raw)
     conn.close()
-    print("Миграция применена")
+    print("???????? ?????????")
 
 
 if __name__ == "__main__":
