@@ -1,18 +1,39 @@
 # CHANGELOG
 
+## Итерация 6 — архивирование студентов
+
+- Добавлены поля `students.is_archived`, `students.archived_at`, `students.archived_by` (`storage/migration_v3.sql`).
+- Создан `modules/archive.py`: `archive_student`, `restore_student`, проверки `check_can_archive`, `check_can_restore`.
+- Бизнес-ограничения: нельзя архивировать при наличии занятий в будущем или академических долгов; повторная архивация запрещена; восстановление невозможно без группы.
+- `catalog_manager.list_students` получил параметр `state` (active/archived/all); `get_journal_rows` исключает архивных без записей; `save_record` и `update_student` запрещают действия с архивными.
+- `search.search_students` получил фильтр `state`; `reporting.load_group_records` — `include_archived`.
+- В интерфейс добавлен раздел «Архив студентов» (admin), чекбокс «Показывать архивных» в поиске.
+- Действия `archive` / `restore` пишутся в журнал действий с пользователем и временем.
+- Добавлены тесты `tests/test_archive.py` (10 тестов).
+
+## Итерация 5 — импорт, массовые операции, резервное копирование
+
+- Создан `modules/importer.py`: импорт CSV/XLSX/JSON, проверка структуры, обязательных полей, дубликатов, бизнес-правил, предпросмотр, отчёт об ошибках, защита от повторного импорта.
+- Создан `modules/bulk_ops.py`: массовое выставление оценок/посещаемости и массовый перевод студентов между группами с проверкой прав и бизнес-правил; SAVEPOINT на каждую запись.
+- Создан `modules/backup.py`: резервное копирование всех таблиц в `.json.gz`, SHA-256, список копий, проверка структуры и ссылочной целостности, восстановление со страховочной копией.
+- В `app.py` добавлены разделы «Импорт данных», «Массовые операции», «Резервные копии».
+- Добавлены примеры файлов в `examples/` и тесты `tests/test_import_bulk_backup.py`.
+
 ## Итерация 4 — исправление бизнес-логики
 
-### Исправленные ошибки
+- Посещаемость: убран `COALESCE(r.attendance, 'П')`; незаполненные занятия не считаются присутствием.
+- Смена группы: `load_group_records` использует `records.student_id`, история сохраняется.
+- График по дисциплинам: `build_subject_chart` принимает отфильтрованный по периоду DataFrame.
+- Транзакции: `save_record` и `action_log` в одной транзакции через `_save_record_tx`.
+- Добавлены `modules/auth.py`, `modules/notifications.py`, админ-панель и уведомления в `app.py`; действия пишутся от имени пользователя.
+- `filter_by_period` работает с датами через `pd.to_datetime`.
+- `.gitignore`, `CHANGELOG.md`, `TEST_REPORT.md` заполнены.
 
-- **Посещаемость**: убрано `COALESCE(r.attendance, 'П')` из запросов `reporting.load_group_records` и `catalog_manager.get_journal_rows`. Незаполненные занятия (без записи в `records`) больше не считаются присутствием. `analytics.compute_summary` считает процент посещаемости только по записям с явно выставленным статусом: `attendance_pct = 100 * count(attendance='П') / count(attendance IS NOT NULL)`. При отсутствии отмеченной посещаемости — `None` («—» в UI).
-- **История при смене группы**: `reporting.load_group_records` переведён с `JOIN lessons l ON l.group_id = s.group_id` на цепочку `students → records → lessons`. Оценки студента остаются видимыми в отчётах после перевода в другую группу. Аналогично `catalog_manager.get_journal_rows` показывает студента в журнале занятия, если он в группе занятия ИЛИ имеет запись за это занятие. `analytics.check_student_at_risk` также использует `records.student_id`.
-- **График по дисциплинам**: `reporting.build_subject_chart` теперь принимает уже отфильтрованный по периоду `records_df`, а не делает собственный SQL-запрос без учёта дат. В `app.py` вызов изменён на `reporting.build_subject_chart(filtered)`.
-- **Транзакции**: `catalog_manager.save_record` разделён на валидацию (read-only) и атомарную транзакцию `_save_record_tx`, в которой выполняются UPSERT в `records` и запись в `action_log`. При ошибке записи в журнал откатывается и сохранение оценки. Аналогично атомарно обёрнуты операции CRUD в `catalog_manager` (группы, студенты, дисциплины, типы работ, занятия).
-- **Учётки, роли, уведомления**: модули `modules/auth.py`, `modules/notifications.py` и раздел «Администрирование» в `app.py` реализованы. Действия логируются с `username`/`user_id` из сессии, а не от `system`; fallback `system` только для системных операций (seed, миграции, автоматические уведомления).
-- **Период в аналитике**: `analytics.filter_by_period` приведён к устойчивой работе с датами через `pd.to_datetime(..., errors="coerce")` — устраняет `TypeError` при сравнении строки с `date`.
-- **Документация**: `.gitignore`, `CHANGELOG.md`, `TEST_REPORT.md` заполнены.
+## Итерация 3 — пользователи, роли, уведомления, админ-панель
 
-### Тесты
-
-- Обновлены тесты `test_analytics.py`, `test_storage_and_logic.py`, `test_auth_rbac_notifications.py`.
-- Добавлены проверки: посещаемость без отметки, смена группы студента, атомарность сохранения оценки, период в графике по дисциплинам.
+- Таблица `users`: логин (`username` UNIQUE), `password_hash` (PBKDF2-HMAC-SHA256), ФИО, email, роль (`admin`/`teacher`/`student`), `is_active`, `created_at`, `last_login`.
+- Модуль `modules/auth.py`: вход, выход, создание пользователей, уникальность логина, смена профиля и пароля, блокировка/разблокировка, смена роли, удаление, защита последнего активного администратора.
+- Персонализация данных: `students.user_id` и `subjects.teacher_user_id`.
+- Модуль `modules/notifications.py` и таблица `notifications`: события `grade_assigned`, `at_risk`, `lesson_created`, `account_security`.
+- Административная панель в `app.py`.
+- Журнал действий расширен полем `user_id`.

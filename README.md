@@ -1,46 +1,18 @@
 # Электронный журнал успеваемости
 
-## Назначение проекта
+## Назначение
+Веб-приложение для учёта успеваемости и посещаемости студентов: справочники, журнал, поиск, аналитика, экспорт, роли и права, уведомления, журнал действий, импорт данных, массовые операции, резервное копирование, архивирование студентов.
 
-Веб-приложение для учёта успеваемости и посещаемости студентов: справочники групп, студентов, дисциплин, типов работ, занятия, оценки, автоматический расчёт показателей, поиск с фильтрацией, аналитика с графиками, экспорт в CSV/XLSX, журнал действий.
-
-## Технологический стек
-
+## Стек
 - Python 3.12
 - Streamlit
-- PostgreSQL 18
+- PostgreSQL
 - psycopg2-binary
-- pandas
-- Matplotlib
-- openpyxl
+- pandas, Matplotlib, openpyxl
 - pytest
 
-## Структура проекта
-
-```text
-electronic_journal/
-├── app.py
-├── requirements.txt
-├── pytest.ini
-├── .gitignore
-├── README.md
-├── CHANGELOG.md
-├── TEST_REPORT.md
-├── storage/
-│   ├── __init__.py
-│   ├── database.py
-│   └── jornal_bda.sql
-├── modules/
-│   ├── __init__.py
-│   ├── action_log.py
-│   ├── catalog_manager.py
-│   ├── analytics.py
-│   ├── reporting.py
-│   └── search.py
-├── tests/
-│   ├── __init__.py
-│   ├── test_analytics.py
-│   ├── test_storage_and_logic.py
-│   └── test_search_and_log.py
-└── docs/
-    └── screenshots/
+## Установка
+```powershell
+cd E:\electronic_journal
+py -3.12 -m pip install --upgrade pip
+py -3.12 -m pip install -r requirements.txt

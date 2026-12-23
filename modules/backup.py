@@ -32,6 +32,17 @@ TABLE_ORDER = [
     "notifications",
 ]
 JSONB_COLUMNS = {("action_log", "old_values"), ("action_log", "new_values")}
+REQUIRED_COLUMNS = {
+    "users": {"id", "username", "password_hash", "role", "is_active"},
+    "groups": {"id", "name", "course", "admission_year"},
+    "students": {"id", "group_id", "full_name", "student_card_num"},
+    "subjects": {"id", "name", "semester", "teacher_name"},
+    "work_types": {"id", "name", "weight"},
+    "lessons": {"id", "group_id", "subject_id", "work_type_id", "lesson_date"},
+    "records": {"id", "lesson_id", "student_id", "grade", "attendance"},
+    "action_log": {"id", "action_type", "object_type", "result", "username"},
+    "notifications": {"id", "user_id", "title", "message", "event_type", "is_read"},
+}
 
 
 def _json_default(value: Any) -> Any:
@@ -131,34 +142,94 @@ def create_backup(
     }
 
 
+def _validate_content(data: dict[str, Any]) -> tuple[bool, str]:
+    if not isinstance(data, dict) or "meta" not in data or "tables" not in data:
+        return False, "Неверная структура резервной копии"
+    tables = data.get("tables")
+    if not isinstance(tables, dict):
+        return False, "Неверный раздел tables"
+    for table in TABLE_ORDER:
+        if table not in tables:
+            return False, f"В копии отсутствует таблица {table}"
+        rows = tables[table]
+        if not isinstance(rows, list):
+            return False, f"Таблица {table}: ожидается список записей"
+        for row in rows:
+            if not isinstance(row, dict):
+                return False, f"Таблица {table}: запись должна быть объектом"
+        if rows:
+            keys = set(rows[0].keys())
+            missing = REQUIRED_COLUMNS[table] - keys
+            if missing:
+                return False, f"Таблица {table}: отсутствуют колонки {', '.join(sorted(missing))}"
+
+    def ids(table: str) -> set[int]:
+        result = set()
+        for row in tables.get(table, []):
+            if row.get("id") is not None:
+                result.add(int(row["id"]))
+        return result
+
+    group_ids = ids("groups")
+    user_ids = ids("users")
+    student_ids = ids("students")
+    subject_ids = ids("subjects")
+    work_type_ids = ids("work_types")
+    lesson_ids = ids("lessons")
+
+    for row in tables.get("students", []):
+        if row.get("group_id") is not None and int(row["group_id"]) not in group_ids:
+            return False, f"students: группа id={row['group_id']} отсутствует"
+        if row.get("user_id") is not None and int(row["user_id"]) not in user_ids:
+            return False, f"students: пользователь id={row['user_id']} отсутствует"
+    for row in tables.get("subjects", []):
+        if row.get("teacher_user_id") is not None and int(row["teacher_user_id"]) not in user_ids:
+            return False, f"subjects: преподаватель id={row['teacher_user_id']} отсутствует"
+    for row in tables.get("lessons", []):
+        if int(row["group_id"]) not in group_ids:
+            return False, f"lessons: группа id={row['group_id']} отсутствует"
+        if int(row["subject_id"]) not in subject_ids:
+            return False, f"lessons: дисциплина id={row['subject_id']} отсутствует"
+        if int(row["work_type_id"]) not in work_type_ids:
+            return False, f"lessons: тип работы id={row['work_type_id']} отсутствует"
+    for row in tables.get("records", []):
+        if int(row["lesson_id"]) not in lesson_ids:
+            return False, f"records: занятие id={row['lesson_id']} отсутствует"
+        if int(row["student_id"]) not in student_ids:
+            return False, f"records: студент id={row['student_id']} отсутствует"
+    for row in tables.get("notifications", []):
+        if int(row["user_id"]) not in user_ids:
+            return False, f"notifications: пользователь id={row['user_id']} отсутствует"
+    for row in tables.get("action_log", []):
+        if row.get("user_id") is not None and int(row["user_id"]) not in user_ids:
+            return False, f"action_log: пользователь id={row['user_id']} отсутствует"
+    return True, "Копия корректна"
+
+
 def verify_backup_file(path_or_filename: str | Path) -> tuple[bool, str]:
     path = Path(path_or_filename)
     if not path.is_absolute():
         path = BACKUP_DIR / path
     if not path.exists():
         return False, "Файл не найден"
+    sidecar = path.with_suffix(path.suffix + ".sha256")
+    if not sidecar.exists():
+        return False, "Не найден файл контрольной суммы"
     try:
         raw = path.read_bytes()
     except OSError as err:
         return False, f"Не удалось прочитать файл: {err}"
     if not raw:
         return False, "Файл пуст"
-    sidecar = path.with_suffix(path.suffix + ".sha256")
-    if sidecar.exists():
-        expected = sidecar.read_text(encoding="utf-8").strip()
-        actual = hashlib.sha256(raw).hexdigest()
-        if expected != actual:
-            return False, "Контрольная сумма не совпадает (файл изменён)"
+    expected = sidecar.read_text(encoding="utf-8").strip()
+    actual = hashlib.sha256(raw).hexdigest()
+    if expected != actual:
+        return False, "Не совпадает контрольная сумма (файл изменён)"
     try:
         data = _deserialize(raw)
     except ValidationError as err:
         return False, str(err)
-    if not isinstance(data, dict) or "meta" not in data or "tables" not in data:
-        return False, "Неверная структура резервной копии"
-    for table in TABLE_ORDER:
-        if table not in data["tables"]:
-            return False, f"В копии отсутствует таблица {table}"
-    return True, "Копия корректна"
+    return _validate_content(data)
 
 
 def list_backups() -> list[dict[str, Any]]:

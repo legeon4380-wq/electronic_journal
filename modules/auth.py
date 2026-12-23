@@ -7,6 +7,7 @@ import secrets
 from typing import Optional
 
 import pandas as pd
+from psycopg2.extras import RealDictCursor
 
 from modules import action_log, notifications
 from storage import database as db
@@ -271,32 +272,43 @@ def create_user(
     if existing:
         raise ConflictError("Логин уже занят")
     clean_email = (email or "").strip() or None
-    if student_id is not None and clean_role != "student":
-        raise ValidationError("Привязка к студенту допустима только для роли student")
     if student_id is not None:
-        if not db.fetch_one("SELECT id FROM students WHERE id=%s", (student_id,)):
-            raise NotFoundError("Студент для привязки не найден")
-    password_hash = hash_password(clean_password)
-    new_id = int(
-        db.execute_returning(
-            "INSERT INTO users(username, password_hash, full_name, email, role, is_active) "
-            "VALUES (%s,%s,%s,%s,%s,TRUE) RETURNING id",
-            (clean_username, password_hash, clean_full_name, clean_email, clean_role),
+        if clean_role != "student":
+            raise ValidationError("Привязка к студенту допустима только для роли student")
+        student = db.fetch_one(
+            "SELECT id, user_id FROM students WHERE id=%s", (student_id,)
         )
-    )
-    if student_id is not None:
-        db.execute("UPDATE students SET user_id=%s WHERE id=%s", (new_id, student_id))
+        if not student:
+            raise NotFoundError("Студент для привязки не найден")
+        if student.get("user_id") is not None:
+            raise ConflictError("У выбранного студента уже есть учётная запись")
+    password_hash = hash_password(clean_password)
     username_log, user_id_log = _actor_meta(actor)
-    action_log.log_action(
-        "create", "user", new_id, "success",
-        new_values={
-            "username": clean_username,
-            "full_name": clean_full_name,
-            "role": clean_role,
-            "student_id": student_id,
-        },
-        username=username_log, user_id=user_id_log,
-    )
+    with db.get_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "INSERT INTO users(username, password_hash, full_name, email, role, is_active) "
+                "VALUES (%s,%s,%s,%s,%s,TRUE) RETURNING id",
+                (clean_username, password_hash, clean_full_name, clean_email, clean_role),
+            )
+            new_id = int(cur.fetchone()["id"])
+            if student_id is not None:
+                cur.execute(
+                    "UPDATE students SET user_id=%s WHERE id=%s AND user_id IS NULL",
+                    (new_id, student_id),
+                )
+                if cur.rowcount == 0:
+                    raise ConflictError("У выбранного студента уже есть учётная запись")
+            action_log.log_action(
+                "create", "user", new_id, "success",
+                new_values={
+                    "username": clean_username,
+                    "full_name": clean_full_name,
+                    "role": clean_role,
+                    "student_id": student_id,
+                },
+                username=username_log, user_id=user_id_log, cur=cur,
+            )
     return new_id
 
 
@@ -466,6 +478,13 @@ def require_student_self(user: Optional[dict], student_id: int) -> None:
         raise AccessDeniedError("Требуется авторизация")
     if user["role"] == "student" and user.get("student_id") != student_id:
         raise AccessDeniedError("Студент может просматривать только собственные данные")
+
+
+def refresh_user(user_id: int) -> dict:
+    row = get_user_by_id(user_id)
+    if not row.get("is_active", True):
+        raise AccessDeniedError("Учётная запись заблокирована администратором")
+    return _public_user(row)
 
 
 def ensure_default_users() -> None:

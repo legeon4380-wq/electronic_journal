@@ -15,7 +15,10 @@ from modules import (
     action_log,
     analytics,
     auth,
+    backup,
+    bulk_ops,
     catalog_manager,
+    importer,
     notifications,
     reporting,
     search,
@@ -373,14 +376,7 @@ def render_catalog_management():
                         st.rerun()
                     except AppError as error:
                         st.error(str(error))
-            uploaded = st.file_uploader("Импорт студентов из CSV", type=["csv"], key="csv_up")
-            if uploaded is not None and st.button("Загрузить CSV"):
-                try:
-                    count = catalog_manager.import_students_csv(group_id, uploaded.read(), actor=user)
-                    set_message("success", f"Импортировано студентов: {count}")
-                    st.rerun()
-                except AppError as error:
-                    st.error(str(error))
+            
 
         st.subheader("Дисциплина")
         teachers = [u for u in auth.list_users(user).to_dict("records") if u["role"] == "teacher"]
@@ -852,6 +848,240 @@ def render_action_log():
         except ValidationError as error:
             st.error(str(error))
 
+def render_import():
+    user = current_user()
+    auth.require_permission(user, "manage_catalogs")
+    st.title("Импорт данных из файла (CSV / XLSX / JSON)")
+    st.caption(
+        "Обязательные поля: full_name, student_card_num, group_name (или group_id). "
+        "Дубликаты по номеру зачётки отклоняются."
+    )
+    uploaded = st.file_uploader(
+        "Выберите файл",
+        type=["csv", "xlsx", "json"],
+        key="import_uploader",
+    )
+    if uploaded is not None:
+        raw = uploaded.getvalue()
+        if st.button("Проверить и показать предпросмотр"):
+            try:
+                analysis = importer.analyze_import(raw, uploaded.name, actor=user)
+                st.session_state["import_analysis"] = analysis
+            except AppError as error:
+                st.session_state["import_analysis"] = None
+                st.error(str(error))
+
+    analysis = st.session_state.get("import_analysis")
+    if analysis:
+        st.write(
+            f"Файл: **{analysis['filename']}** | Всего строк: **{analysis['total_rows']}** | "
+            f"Валидных: **{analysis['valid_count']}** | Отклонённых: **{analysis['invalid_count']}**"
+        )
+        if analysis["invalid_rows"]:
+            st.subheader("Ошибки")
+            err_df = pd.DataFrame(
+                [
+                    {
+                        "Строка": e["row_number"],
+                        "Причина": e["errors"],
+                        "Данные": str(e["data"]),
+                    }
+                    for e in analysis["invalid_rows"]
+                ]
+            )
+            st.dataframe(err_df, use_container_width=True, hide_index=True)
+        st.subheader("Предпросмотр валидных записей")
+        if analysis["preview"].empty:
+            st.warning("Нет валидных записей для импорта.")
+        else:
+            st.dataframe(analysis["preview"], use_container_width=True, hide_index=True)
+            st.checkbox("Подтверждаю импорт валидных записей в БД", key="import_confirm")
+            if st.session_state.get("import_confirm") and st.button("Выполнить импорт"):
+                try:
+                    result = importer.execute_import(analysis["valid_rows"], actor=user)
+                    st.session_state["import_analysis"] = None
+                    set_message(
+                        "success",
+                        f"Импорт завершён: добавлено {result['inserted']}, пропущено дубликатов {result['skipped']}",
+                    )
+                    st.rerun()
+                except AppError as error:
+                    st.error(str(error))
+
+
+def render_bulk_operations():
+    user = current_user()
+    st.title("Массовые операции")
+    tab1, tab2 = st.tabs(["Массовые оценки и посещаемость", "Массовый перевод студентов"])
+
+    with tab1:
+        st.subheader("Массовое выставление оценок и посещаемости")
+        group_id = select_group("Группа", key="b_group")
+        if group_id is None:
+            return
+        subject_id = select_subject("Дисциплина", key="b_subject")
+        if subject_id is None:
+            return
+        lessons = catalog_manager.list_lessons(group_id, subject_id, actor=user)
+        if not lessons:
+            st.warning("Занятий не найдено.")
+        else:
+            lesson_options = {
+                f"{l['lesson_date']} — {l['topic']} [{l['work_type_name']}]": l["id"]
+                for l in lessons
+            }
+            selected_lesson_label = st.selectbox("Занятие", list(lesson_options.keys()), key="b_lesson")
+            lesson_id = lesson_options[selected_lesson_label]
+            rows = catalog_manager.get_journal_rows(lesson_id, actor=user)
+            if not rows:
+                st.warning("В группе нет студентов.")
+            else:
+                df = pd.DataFrame(rows).rename(columns={
+                    "full_name": "ФИО Студента",
+                    "attendance": "Статус",
+                    "grade": "Оценка",
+                    "weight": "Вес",
+                })
+                df.insert(0, "Выбрать", False)
+                df["Статус"] = df["Статус"].fillna("")
+                df["Оценка"] = df["Оценка"].astype("Int64")
+                edited = st.data_editor(
+                    df,
+                    hide_index=True,
+                    use_container_width=True,
+                    disabled=["ФИО Студента", "Вес", "student_id"],
+                    column_config={
+                        "Выбрать": st.column_config.CheckboxColumn("Выбрать", default=False),
+                        "Статус": st.column_config.SelectboxColumn(
+                            options=["", "П", "Н", "У", "Б"], required=False
+                        ),
+                        "Оценка": st.column_config.NumberColumn(min_value=2, max_value=5, step=1),
+                    },
+                    key=f"bulk_editor_{lesson_id}",
+                )
+                selected = edited[edited["Выбрать"] == True]
+                st.write(f"Выбрано записей: **{len(selected)}**")
+                st.checkbox("Подтверждаю массовое сохранение выбранных записей", key="bulk_confirm_records")
+                if st.session_state.get("bulk_confirm_records") and st.button("Применить массово"):
+                    items = []
+                    for _, row in selected.iterrows():
+                        grade = row["Оценка"]
+                        items.append({
+                            "student_id": int(row["student_id"]),
+                            "grade": None if pd.isna(grade) else int(grade),
+                            "attendance": str(row["Статус"]).strip(),
+                        })
+                    try:
+                        result = bulk_ops.bulk_save_records(lesson_id, items, actor=user)
+                        st.success(
+                            f"Обработано: {result['processed']}, успешно: {result['success']}, ошибок: {result['failed']}"
+                        )
+                        if result["errors"]:
+                            st.error("Ошибки по записям:")
+                            st.dataframe(pd.DataFrame(result["errors"]), use_container_width=True)
+                    except AppError as error:
+                        st.error(str(error))
+
+    with tab2:
+        st.subheader("Массовый перевод студентов в другую группу")
+        groups = catalog_manager.list_groups(actor=user)
+        if len(groups) < 2:
+            st.info("Для перевода нужно минимум две группы.")
+            return
+        group_opts = {g["name"]: g["id"] for g in groups}
+        src_label = st.selectbox("Исходная группа", list(group_opts.keys()), key="bt_src")
+        src_id = group_opts[src_label]
+        students = catalog_manager.list_students(src_id, actor=user)
+        if not students:
+            st.warning("В исходной группе нет студентов.")
+            return
+        df_st = pd.DataFrame(students)
+        df_st.insert(0, "Выбрать", False)
+        edited_st = st.data_editor(
+            df_st,
+            hide_index=True,
+            use_container_width=True,
+            disabled=["id", "group_id", "user_id"],
+            column_config={"Выбрать": st.column_config.CheckboxColumn("Выбрать", default=False)},
+            key="bulk_transfer_editor",
+        )
+        selected_st = edited_st[edited_st["Выбрать"] == True]
+        st.write(f"Выбрано студентов: **{len(selected_st)}**")
+        target_label = st.selectbox(
+            "Целевая группа",
+            [g for g in group_opts.keys() if g != src_label],
+            key="bt_target",
+        )
+        target_id = group_opts[target_label]
+        st.checkbox("Подтверждаю перевод выбранных студентов", key="bulk_confirm_transfer")
+        if st.session_state.get("bulk_confirm_transfer") and st.button("Перевести выбранных"):
+            ids = [int(x) for x in selected_st["id"].tolist()]
+            try:
+                result = bulk_ops.bulk_transfer_students(ids, target_id, actor=user)
+                st.success(
+                    f"Обработано: {result['processed']}, переведено: {result['success']}, ошибок: {result['failed']}"
+                )
+                if result["errors"]:
+                    st.error("Ошибки:")
+                    st.dataframe(pd.DataFrame(result["errors"]), use_container_width=True)
+            except AppError as error:
+                st.error(str(error))
+
+
+def render_backups():
+    user = current_user()
+    auth.require_permission(user, "manage_catalogs")
+    st.title("Резервные копии")
+    if st.button("Создать резервную копию"):
+        try:
+            info = backup.create_backup(actor=user, label="manual")
+            set_message("success", f"Копия создана: {info['filename']} ({info['size']} байт)")
+            st.rerun()
+        except AppError as error:
+            st.error(str(error))
+
+    backups = backup.list_backups()
+    if not backups:
+        st.info("Резервных копий пока нет.")
+        return
+    df = pd.DataFrame(
+        [
+            {
+                "Файл": b["filename"],
+                "Создана": b["created_at"],
+                "Размер, байт": b["size"],
+                "Строк": b["rows"],
+                "Корректна": b["valid"],
+                "Сообщение": b["message"],
+            }
+            for b in backups
+        ]
+    )
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    opts = {b["filename"]: b["filename"] for b in backups}
+    selected = st.selectbox("Выберите копию", list(opts.keys()))
+    col1, col2 = st.columns(2)
+    if col1.button("Проверить корректность"):
+        ok, msg = backup.verify_backup_file(selected)
+        if ok:
+            st.success(msg)
+        else:
+            st.error(msg)
+    with col2:
+        st.checkbox("Подтверждаю восстановление (текущие данные будут заменены)", key="restore_confirm")
+    if st.session_state.get("restore_confirm") and st.button("Восстановить из копии"):
+        try:
+            res = backup.restore_backup(selected, actor=user, create_safety_copy=True)
+            safety_name = res["safety_copy"]["filename"] if res["safety_copy"] else "—"
+            set_message(
+                "success",
+                f"Данные восстановлены из {res['source']}. "
+                f"Копия текущего состояния перед восстановлением: {safety_name}",
+            )
+            st.rerun()
+        except AppError as error:
+            st.error(str(error))
 
 def main():
     init_state()
@@ -864,6 +1094,13 @@ def main():
         st.error(str(error))
         st.stop()
     show_message()
+    if st.session_state["user"]:
+        try:
+            st.session_state["user"] = auth.refresh_user(st.session_state["user"]["id"])
+        except AppError as error:
+            st.session_state["user"] = None
+            set_message("error", str(error))
+            st.rerun()
     if not st.session_state["user"]:
         render_login()
         return
@@ -873,8 +1110,15 @@ def main():
     st.sidebar.write(f"**{user['full_name']}** ({auth.ROLE_LABELS.get(user['role'], user['role'])})")
 
     pages_by_role = {
-        "admin": ["Журнал", "Поиск", "Статистика", "Ведомости", "Администрирование", "Журнал действий", "Уведомления", "Профиль"],
-        "teacher": ["Журнал", "Поиск", "Статистика", "Ведомости", "Уведомления", "Профиль"],
+        "admin": [
+            "Журнал", "Поиск", "Статистика", "Ведомости",
+            "Импорт данных", "Массовые операции", "Резервные копии",
+            "Администрирование", "Журнал действий", "Уведомления", "Профиль",
+        ],
+        "teacher": [
+            "Журнал", "Поиск", "Статистика", "Ведомости",
+            "Массовые операции", "Уведомления", "Профиль",
+        ],
         "student": ["Журнал", "Статистика", "Ведомости", "Уведомления", "Профиль"],
     }
     pages = pages_by_role.get(user["role"], ["Уведомления", "Профиль"])
@@ -917,6 +1161,12 @@ def main():
         render_action_log()
     elif page == "Уведомления":
         render_notifications()
+    elif page == "Импорт данных":
+        render_import()
+    elif page == "Массовые операции":
+        render_bulk_operations()
+    elif page == "Резервные копии":
+        render_backups()
     else:
         render_profile()
 

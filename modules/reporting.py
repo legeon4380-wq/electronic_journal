@@ -16,11 +16,12 @@ def load_group_records(
     subject_id: Optional[int] = None,
     semester: Optional[int] = None,
     actor: Optional[dict] = None,
+    include_archived: bool = False,
 ) -> pd.DataFrame:
     sql = """
         SELECT s.id AS student_id,
                s.full_name,
-               g.name AS group_name,
+               COALESCE(lg.name, g.name) AS group_name,
                sub.name AS subject_name,
                l.id AS lesson_id,
                l.lesson_date,
@@ -33,11 +34,14 @@ def load_group_records(
         JOIN groups g ON g.id = s.group_id
         LEFT JOIN records r ON r.student_id = s.id
         LEFT JOIN lessons l ON l.id = r.lesson_id
+        LEFT JOIN groups lg ON lg.id = l.group_id
         LEFT JOIN subjects sub ON sub.id = l.subject_id
         LEFT JOIN work_types wt ON wt.id = l.work_type_id
         WHERE 1=1
     """
     params: list = []
+    if not include_archived:
+        sql += " AND s.is_archived = FALSE"
     if actor is not None:
         if actor.get("role") == "student":
             if not actor.get("student_id"):
@@ -70,7 +74,6 @@ def load_group_records(
         "weight", "grade", "attendance",
     ]
     return pd.DataFrame(rows, columns=columns)
-
 
 def build_summary(
     group_id: Optional[int] = None,

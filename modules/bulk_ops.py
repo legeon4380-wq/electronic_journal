@@ -38,6 +38,7 @@ def bulk_save_records(
                 student_id = item.get("student_id")
                 grade_raw = item.get("grade")
                 attendance_raw = item.get("attendance")
+                cur.execute("SAVEPOINT sp_bulk_record")
                 try:
                     if student_id is None:
                         raise ValidationError("не указан student_id")
@@ -83,15 +84,15 @@ def bulk_save_records(
                         user_id=meta_user_id,
                         cur=cur,
                     )
+                    cur.execute("RELEASE SAVEPOINT sp_bulk_record")
                     success += 1
                 except Exception as error:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_bulk_record")
+                    cur.execute("RELEASE SAVEPOINT sp_bulk_record")
                     errors.append(
-                        {
-                            "student_id": student_id,
-                            "error": str(error),
-                            "item": item,
-                        }
+                        {"student_id": student_id, "error": str(error), "item": item}
                     )
+
             action_log.log_action(
                 "bulk_save_records",
                 "lesson",
@@ -140,6 +141,7 @@ def bulk_transfer_students(
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             for sid in student_ids:
                 processed += 1
+                cur.execute("SAVEPOINT sp_bulk_transfer")
                 try:
                     sid_int = int(sid)
                     cur.execute(
@@ -170,10 +172,14 @@ def bulk_transfer_students(
                         user_id=meta_user_id,
                         cur=cur,
                     )
+                    cur.execute("RELEASE SAVEPOINT sp_bulk_transfer")
                     transferred.append(sid_int)
                     success += 1
                 except Exception as error:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_bulk_transfer")
+                    cur.execute("RELEASE SAVEPOINT sp_bulk_transfer")
                     errors.append({"student_id": sid, "error": str(error)})
+
             action_log.log_action(
                 "bulk_transfer_students",
                 "group",
